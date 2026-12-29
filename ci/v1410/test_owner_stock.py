@@ -1,0 +1,166 @@
+#!/usr/bin/env python3
+"""One private owner, one fixture account. All identities generated during disposable stock run."""
+from lab_api import *
+import hashlib, math, re, subprocess, sys
+PROJECT=os.environ['TP819_PROJECT']
+PRIVATE=ROOT.parent/'private'
+F=json.loads((PRIVATE/'fixture/config.json').read_text())
+SECRET_KEYS={'PLEOS_OWNER_CLIENT_ID_SECRET','PLEOS_OWNER_CLIENT_SECRET','PLEOS_OWNER_VIN_SECRET','PLEOS_OWNER_REFERENCE_SECRET'}
+EXPECTED={'battery_soc':0,'plugged_in':False,'charging':False,'remaining_minutes':0,'range_km':160.9344,'odometer_km':0}
+UNITS={'battery_soc':'%','plugged_in':'','charging':'','remaining_minutes':'min','range_km':'km','odometer_km':'km'}
+EXT='pleos-'+hashlib.sha256((F['Brand']+'\0'+F['ClientID']+'\0'+F['VIN']).encode()).hexdigest()[:32]
+PROTO={'remote_id':EXT,'device_number':EXT}
+STATE='p038-stock-private.json'
+def gate(name): print('PASS GATE '+name,flush=True)
+def run(*args):return subprocess.check_output(args,stderr=subprocess.DEVNULL,text=True,timeout=35)
+def counters():
+ x=json.loads(run('docker','exec',PROJECT+'-simulator','/app','--counts'))
+ assert set(x)=={'Login','List','Battery','Powertrain','Driving','Rejected','Mutation'} and all(type(v) is int and v>=0 for v in x.values())
+ return x
+def wait(fn,seconds=180):
+ deadline=time.monotonic()+seconds
+ while time.monotonic()<deadline:
+  try:
+   value=fn()
+   if value:return value
+  except (RuntimeError,TimeoutError,urllib.error.URLError,subprocess.SubprocessError):pass
+  time.sleep(3)
+ raise RuntimeError('bounded stock gate timeout')
+def quiet(before,seconds=23):
+ time.sleep(seconds);assert counters()==before,'unexpected upstream action'
+def no_values(obj,ref):
+ s=json.dumps(obj,ensure_ascii=False)
+ for secret in [F['ClientID'],F['ClientSecret'],F['VIN'],ref,'fixture-pleos-token-only','private-fixture-never-forward']:
+  assert secret not in s, 'secret found'
+def tid(admin,email):
+ rows=api('GET','/api/v1/user',admin,query={'email':email,'page':1,'page_size':10})['list'];hits=[r for r in rows if r.get('email')==email]
+ assert len(hits)==1 and hits[0]['authority']=='TENANT_ADMIN';v=hits[0]['tenant_id'];assert re.fullmatch(r'[0-9a-f]{8}',v);return v
+def config(tenant,name):
+ t=api('POST','/api/v1/device/template',tenant,{'name':name,'description':'isolated synthetic monitoring test'})
+ if isinstance(t,dict) and t.get('id'):tid=t['id']
+ else:
+  rows=api('GET','/api/v1/device/template',tenant,query={'name':name,'page':1,'page_size':10})['list'];hits=[r for r in rows if r.get('name')==name];assert len(hits)==1;tid=hits[0]['id']
+ for field in EXPECTED:
+  api('POST','/api/v1/device/model/telemetry',tenant,{'device_template_id':tid,'data_identifier':field,'data_name':field,'data_type':'Boolean' if type(EXPECTED[field]) is bool else 'Number','unit':UNITS[field],'read_write_flag':'R','description':''})
+ cfg=api('POST','/api/v1/device_config',tenant,{'name':name+' config','device_type':'1','protocol_type':'MQTT','device_conn_type':'B','device_template_id':tid});assert cfg.get('id');return cfg['id']
+def access(token,pid,name,voucher):
+ encoded=json.dumps(voucher,separators=(',',':'))
+ result=api('POST','/api/v1/service/access',token,{'name':name,'service_plugin_id':pid,'voucher':encoded});assert result.get('id')
+ rows=api('GET','/api/v1/service/access/list',token,query={'service_plugin_id':pid,'page':1,'page_size':100})['list'];hit=[r for r in rows if r['id']==result['id']];assert len(hit)==1 and json.loads(hit[0]['voucher'])==voucher
+ return result['id'],encoded,hit[0]['tenant_id']
+def discover(token,encoded):
+ try:return api('GET','/api/v1/service/access/device/list',token,query={'voucher':encoded,'page':1,'page_size':10}).get('list',[])
+ except RuntimeError:return []
+def bind(token,access_id,cfg,name):
+ result=api('POST','/api/v1/device/service/access/batch',token,{'service_access_id':access_id,'device_list':[{'device_name':name,'device_number':EXT,'device_config_id':cfg,'protocol_config':json.dumps(PROTO)}]})
+ assert isinstance(result,list) and len(result)==1 and result[0].get('id');return result[0]
+def numeq(x,y):return x is y if type(y) is bool else type(x) in (int,float) and math.isclose(x,y,rel_tol=0,abs_tol=1e-7)
+def actual_current(token,d):
+ got=api('GET','/api/v1/telemetry/datas/current/'+d,token)
+ if not isinstance(got,list):return False
+ data={r.get('key'):r.get('value') for r in got if r.get('device_id')==d and r.get('ts') is not None}
+ return all(numeq(data.get(k),v) for k,v in EXPECTED.items())
+def actual_history(token,d):
+ for k,v in EXPECTED.items():
+  now=int(time.time());got=api('GET','/api/v1/telemetry/datas/history',token,query={'device_id':d,'key':k,'start_time':now-600,'end_time':now+2})
+  if not isinstance(got,list) or not any(r.get('device_id')==d and r.get('key')==k and r.get('ts') is not None and numeq(r.get('value'),v) for r in got):return False
+ return True
+def assert_foreign_no_data(token,d):
+ try:got=api('GET','/api/v1/telemetry/datas/current/'+d,token)
+ except RuntimeError:return
+ assert not any(r.get('value') is not None and r.get('ts') is not None for r in (got or []) if isinstance(r,dict)), 'foreign received telemetry'
+
+admin,tenant=init()
+if sys.argv[1]=='install':
+ ref=secrets.token_hex(32);owner=tid(admin,credentials()['tenant']['email'])
+ before=wait(lambda:counters(),30);assert all(v==0 for v in before.values())
+ entries=[v for v in api('GET','/api/v1/plugin/catalog',admin) if v['id']=='pleos-cloud'];assert len(entries)==1;entry=entries[0]
+ fields=entry['fields'];assert {k for k,v in fields.items() if v['secret']}==SECRET_KEYS and all(v['required'] and 'default' not in v for v in fields.values());assert not entry.get('installation')
+ values={'PLEOS_OWNER_CLIENT_ID_SECRET':F['ClientID'],'PLEOS_OWNER_CLIENT_SECRET':F['ClientSecret'],'PLEOS_OWNER_VIN_SECRET':F['VIN'],'PLEOS_OWNER_REFERENCE_SECRET':ref,'PLEOS_OWNER_TENANT_ID':owner,'PLEOS_OWNER_BRAND':F['Brand'],'PLEOS_PRIVATE_PROTOTYPE':'owner-self-hosted'}
+ try:api('POST','/api/v1/plugin/installs',admin,{'plugin_id':'pleos-cloud','config':{'PLEOS_PRIVATE_PROTOTYPE':'disabled'}})
+ except RuntimeError:pass
+ else:raise AssertionError('opt-out install incorrectly accepted')
+ no_values(entry,ref);gate('signed catalog secret field contract and opt-out installation refused')
+ partial=dict(values);partial.pop('PLEOS_OWNER_CLIENT_SECRET')
+ row=api('POST','/api/v1/plugin/installs',admin,{'plugin_id':'pleos-cloud','config':partial},headers={'Idempotency-Key':'tp819-p038-partial'})
+ assert row['state']=='pending_config' and 'PLEOS_OWNER_CLIENT_SECRET' not in row['secrets_set'];no_values(row,ref);quiet(before,23);gate('missing secret pending config and zero upstream')
+ row=api('PUT','/api/v1/plugin/installs/'+row['id']+'/config',admin,{'config':{'PLEOS_OWNER_CLIENT_SECRET':F['ClientSecret']}});install_id=row['id'];no_values(row,ref)
+ def enabled():
+  x=api('GET','/api/v1/plugin/installs/'+install_id,admin);no_values(x,ref)
+  if x['state'] in ('failed','disabled','error'):raise AssertionError('installation failed')
+  if x['state']=='enabled':return x
+ row=wait(enabled,300);assert row['health']=='ok' and set(row['secrets_set'])==SECRET_KEYS and row['config']=={'PLEOS_OWNER_TENANT_ID':owner,'PLEOS_OWNER_BRAND':F['Brand'],'PLEOS_PRIVATE_PROTOTYPE':'owner-self-hosted'}
+ no_values(api('GET','/api/v1/plugin/catalog',admin),ref);gate('actual enabled install and secret keys only in API')
+ # Exact active container from official Agent private ledger, not a simulator.
+ ledger=json.loads(run('docker','exec','tp-agent-'+PROJECT,'cat','/run/agent/state/state.json.activation'));cid=ledger['instances']['pleos-cloud']['container_id'];assert re.fullmatch(r'[0-9a-f]{64}',cid)
+ x=json.loads(run('docker','inspect','--format','{{json .}}',cid));assert x['State']['Running'] and x['Config']['User']=='65534:65534'
+ expected_image=run('docker','image','inspect',PROJECT+'-p038:local','--format','{{.Id}}').strip();assert x['Image']==expected_image
+ assert x['HostConfig']['ReadonlyRootfs'] and 'ALL' in x['HostConfig']['CapDrop'] and not x['Mounts'] and x['HostConfig']['LogConfig']['Type']=='none'
+ env=dict(v.split('=',1) for v in x['Config']['Env'] if '=' in v)
+ assert all(env.get(k)==v for k,v in values.items()) and env['SSL_CERT_FILE']=='/fixture-ca.pem' and env['SSL_CERT_DIR']=='/fixture-empty-roots' and env['SERVICE_SYNC_INTERVAL']=='10s'
+ assert run('docker','exec',cid,'id','-u').strip()=='65534'
+ quiet(before,23);gate('actual rootless runtime with secret injection and no pre-access upstream')
+ # Read-only installation row for this exact synthetic plugin. No raw row in stdout.
+ sql="BEGIN READ ONLY; SELECT json_build_object('config',config_public,'keys',secret_keys) FROM plugin_installations WHERE plugin_id='pleos-cloud'; COMMIT;"
+ raw=run('docker','compose','exec','-T','postgres','sh','-ec','PGPASSWORD="$POSTGRES_PASSWORD" exec psql -X -qAt -h 127.0.0.1 -U "$POSTGRES_USER" -d "$POSTGRES_DB" -v ON_ERROR_STOP=1 "$@"','psql','-c',sql)
+ rows=[json.loads(l) for l in raw.splitlines() if l.startswith('{')];assert len(rows)==1;no_values(rows[0],ref);assert set(json.loads(rows[0]['keys']))==SECRET_KEYS and json.loads(rows[0]['config'])=={'PLEOS_OWNER_TENANT_ID':owner,'PLEOS_OWNER_BRAND':F['Brand'],'PLEOS_PRIVATE_PROTOTYPE':'owner-self-hosted'}
+ gate('scoped installation database row contains names not secret values')
+ save_private(STATE,{'ref':ref,'owner':owner,'install_id':install_id,'cid':cid})
+elif sys.argv[1]=='bind':
+ st=read_private(STATE);ref=st['ref'];owner=st['owner'];before=counters();assert all(v==0 for v in before.values())
+ other={'email':'tp819-p038-other@example.invalid','password':'Aa9!'+secrets.token_hex(12)}
+ api('POST','/api/v1/user',admin,{**other,'name':'P038 foreign synthetic tenant','phone_number':'2025550101','remark':'isolated test'})
+ ot=login(other);other_id=tid(admin,other['email']);assert other_id!=owner
+ plugin=api('GET','/api/v1/service/plugin/info',tenant,query={'service_identifier':'pleos-cloud'});pid=plugin['id']
+ foreign_plugin=api('GET','/api/v1/service/plugin/info',ot,query={'service_identifier':'pleos-cloud'});assert foreign_plugin['id']==pid
+ form=api('GET','/api/v1/service/access/voucher/form',tenant,query={'service_plugin_id':pid});text=json.dumps(form);assert 'owner_reference' in text and 'owner_personal_use' in text and not re.search(r'"(?:client_id|client_secret|vin)"\s*:',text)
+ no_values(form,ref);gate('actual tenant voucher form excludes cloud credentials')
+ bad=access(tenant,pid,'P038 wrong ref',{'owner_reference':secrets.token_hex(32),'owner_personal_use':True})
+ opt=access(tenant,pid,'P038 optout',{'owner_reference':ref,'owner_personal_use':False})
+ foreign=access(ot,pid,'P038 foreign copied ref',{'owner_reference':ref,'owner_personal_use':True});assert foreign[2]==other_id
+ assert not discover(tenant,bad[1]) and not discover(tenant,opt[1]) and not discover(ot,foreign[1]);quiet(before,23)
+ gate('wrong ref opt-out and foreign tenant no discovery or upstream')
+ foreign_cfg=config(ot,'P038 foreign model')
+ try:d=bind(ot,foreign[0],foreign_cfg,'P038 foreign forged')
+ except RuntimeError:
+  rows=api('GET','/api/v1/device',ot,query={'service_access_id':foreign[0],'page':1,'page_size':100});assert rows['total']==0
+ else:
+  assert d.get('tenant_id')==other_id;quiet(before,23);assert_foreign_no_data(ot,d['id']);api('DELETE','/api/v1/device/'+d['id'],ot)
+ quiet(before,23);gate('foreign forged binding rejected or no telemetry and zero upstream')
+ good=access(tenant,pid,'P038 owned fixture',{'owner_reference':ref,'owner_personal_use':True});assert good[2]==owner
+ found=wait(lambda:next((r for r in discover(tenant,good[1]) if r.get('device_number')==EXT),None),180)
+ assert json.loads(found['protocol_config'])==PROTO and not found.get('is_bind');no_values(found,ref)
+ count=counters();assert count['Login']>=1 and count['List']>=1 and count['Mutation']==0 and count['Rejected']==0
+ gate('legitimate owner identity cache from actual TLS fixture')
+ # Legacy callback cannot authenticate caller tenant; copied exact ref may reveal only generic cached opaque identity.
+ leaked=discover(ot,foreign[1]);assert not leaked or len(leaked)==1
+ for hit in leaked:assert hit.get('device_number')==EXT and json.loads(hit['protocol_config'])==PROTO;no_values(hit,ref)
+ assert counters()==count
+ gate('copied reference cannot trigger upstream or expose cloud secrets')
+ cfg=config(tenant,'P038 owned Kia model');d=bind(tenant,good[0],cfg,'P038 owned fixture');actual='svc-'+hashlib.sha256((owner+':'+good[0]+':'+EXT).encode()).hexdigest()[:32]
+ assert d['tenant_id']==owner and d['service_access_id']==good[0] and d['device_config_id']==cfg and d['device_number']==actual and json.loads(d['protocol_config'])==PROTO and d['is_enabled']=='enabled' and d['activate_flag']=='active'
+ detail=api('GET','/api/v1/device/detail/'+d['id'],tenant);assert detail['id']==d['id'] and detail['tenant_id']==owner and detail['device_number']==actual
+ try:api('GET','/api/v1/device/detail/'+d['id'],ot)
+ except RuntimeError:pass
+ else:raise AssertionError('foreign owner detail accessible')
+ st.update({'device':d['id'],'access':good[0],'voucher':good[1],'foreign':foreign[0],'other':other,'bad':bad[0],'opt':opt[0]});save_private(STATE,st);gate('actual owner bound identity and foreign detail denied')
+elif sys.argv[1]=='readback':
+ st=read_private(STATE);device=st['device'];ref=st['ref'];ot=login(st['other'])
+ wait(lambda:actual_current(tenant,device));gate('six fresh actual current measurements')
+ wait(lambda:actual_history(tenant,device));gate('six actual history measurements')
+ wait(lambda:(lambda x:x.get('is_online')==1 and x.get('device_status')==1)(api('GET','/api/v1/device/online/status/'+device,tenant)));gate('owner online actual status')
+ assert_foreign_no_data(ot,device);gate('foreign tenant no current data')
+ # No accepted controls and no vendor mutations.
+ snapshot=counters();assert snapshot['Battery']>=1 and snapshot['Powertrain']>=1 and snapshot['Driving']>=1 and snapshot['Mutation']==0 and snapshot['Rejected']==0;gate('independent fixture status count and zero mutations')
+ api('DELETE','/api/v1/device/'+device,tenant)
+ wait(lambda:any(r.get('device_number')==EXT and not r.get('is_bind') for r in discover(tenant,st['voucher'])),90)
+ api('DELETE','/api/v1/service/access/'+st['access'],tenant)
+ time.sleep(23);before=counters();quiet(before,23);assert not discover(tenant,st['voucher']);gate('owner unbound access revoked and no later upstream')
+ for aid in (st['bad'],st['opt']):api('DELETE','/api/v1/service/access/'+aid,tenant)
+ api('DELETE','/api/v1/service/access/'+st['foreign'],ot)
+ # No raw output: scan actual backend/agent logs only inside process and require no synthetic secret values.
+ for args in [['docker','compose','logs','--no-color','backend'],['docker','logs','tp-agent-'+PROJECT]]:
+  text=run(*args)
+  no_values(text,ref)
+ gate('actual backend Agent logs contain no fixture secrets')
+else:raise AssertionError('unknown gate phase')
