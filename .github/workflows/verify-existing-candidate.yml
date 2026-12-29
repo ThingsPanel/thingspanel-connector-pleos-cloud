@@ -1,0 +1,70 @@
+name: P038 verify existing immutable candidate (no publication)
+on:
+  workflow_dispatch:
+    inputs:
+      approved_revision:
+        description: Exact independently approved read-only verifier revision
+        required: true
+        type: string
+permissions:
+  contents: read
+  packages: read
+concurrency:
+  group: p038-existing-candidate-verification
+  cancel-in-progress: false
+jobs:
+  verify:
+    if: github.event_name == 'workflow_dispatch' && github.repository == 'ThingsPanel/thingspanel-connector-pleos-cloud' && github.ref == 'refs/heads/main' && inputs.approved_revision == github.sha
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    env:
+      PRODUCTION_SOURCE: e8c0e8c3b74d0ee69fec4229a46a6761126aaca6
+      CANDIDATE_VERSION: '0.1.0'
+      REGISTRY_REPO: thingspanel/thingspanel-connector-pleos-cloud
+      VERIFY_EXISTING: 'true'
+      BUILD_WORKFLOW_REVISION: e5800f0cd7fff0576402c9573761bc0f25ef6f80
+      DIGEST: sha256:74c3fd23c066d6dbfe2806e3088f6539eb4b5e2bd52d8b91ab51505c74a5bd00
+      CANDIDATE_TAG: ghcr.io/thingspanel/thingspanel-connector-pleos-cloud:candidate-0.1.0-e8c0e8c3b74d0ee69fec4229a46a6761126aaca6-52432774702-1
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: e8c0e8c3b74d0ee69fec4229a46a6761126aaca6
+          path: source
+          persist-credentials: false
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff
+        with:
+          go-version-file: source/go.mod
+      - name: Verify exact approved verifier and previously built source
+        run: |
+          set -euo pipefail
+          [[ "$(git rev-parse HEAD)" == "$GITHUB_SHA" && "$(git -C source rev-parse HEAD)" == "$PRODUCTION_SOURCE" ]]
+          [[ -z "$(git -C source status --porcelain)" ]]
+          git diff --name-only "$BUILD_WORKFLOW_REVISION" "$GITHUB_SHA" | LC_ALL=C sort > /tmp/p038-existing-files
+          printf '%s\n' '.github/workflows/verify-existing-candidate.yml' 'ci/verify-p038-candidate.py' > /tmp/p038-existing-expected
+          cmp /tmp/p038-existing-files /tmp/p038-existing-expected
+          test -f "$(go env GOROOT)/LICENSE"
+          test -f "$(go env GOROOT)/PATENTS"
+      - uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Verify already pushed immutable index, child/config/app and license bytes
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          cd source
+          python3 ../ci/verify-p038-candidate.py verify
+          cat candidate-evidence.json >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: P038-v010-existing-candidate-${{ github.run_id }}-${{ github.run_attempt }}
+          path: source/candidate-evidence.json
+          if-no-files-found: error
+          retention-days: 30

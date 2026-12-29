@@ -19,11 +19,20 @@ def ident():
     assert os.environ['REGISTRY_REPO']==REPO
     for k in ('GITHUB_RUN_ID','GITHUB_RUN_ATTEMPT'):assert re.fullmatch(r'[0-9]+',os.environ[k])
     assert re.fullmatch(r'[0-9a-f]{40}',os.environ['GITHUB_SHA'])
-    tag=f'{REGISTRY}:candidate-{VERSION}-{SOURCE}-{os.environ["GITHUB_RUN_ID"]}-{os.environ["GITHUB_RUN_ATTEMPT"]}'
+    if os.environ.get('VERIFY_EXISTING')=='true':
+        # Recover the one immutable candidate pushed by the reviewed original run.
+        # No package creation, update, retag or rebuild is permitted in this mode.
+        assert os.environ['DIGEST']=='sha256:74c3fd23c066d6dbfe2806e3088f6539eb4b5e2bd52d8b91ab51505c74a5bd00'
+        assert os.environ['BUILD_WORKFLOW_REVISION']=='e5800f0cd7fff0576402c9573761bc0f25ef6f80'
+        build_run,attempt='52432774702','1'
+    else:
+        build_run,attempt=os.environ['GITHUB_RUN_ID'],os.environ['GITHUB_RUN_ATTEMPT']
+    tag=f'{REGISTRY}:candidate-{VERSION}-{SOURCE}-{build_run}-{attempt}'
     assert os.environ['CANDIDATE_TAG']==tag
     return tag
 
 def preflight():
+    assert os.environ.get("VERIFY_EXISTING")!="true"
     tag=ident()
     # This assignment is the first package publication; reject any existing
     # package instead of guessing whether it is ours. Confirmed 404 only.
@@ -74,7 +83,7 @@ def verify():
     assert manifest(digest,digest,token)==idx
     children=idx['manifests']
     assert sorted((x['platform']['os'],x['platform']['architecture']) for x in children)==[('linux','amd64'),('linux','arm64')]
-    out={'source':SOURCE,'workflow_revision':os.environ['GITHUB_SHA'],'version':VERSION,'tag':tag,'image':REGISTRY+'@'+digest,'index_digest':digest,'architectures':{},'verification':'actual exact registry candidate identity and bytes; packaged stock/default signed and physical acceptance are separate'}
+    out={'source':SOURCE,'workflow_revision':os.environ.get('BUILD_WORKFLOW_REVISION',os.environ['GITHUB_SHA']),'verifier_workflow_revision':os.environ['GITHUB_SHA'],'version':VERSION,'tag':tag,'image':REGISTRY+'@'+digest,'index_digest':digest,'architectures':{},'verification':'actual exact registry candidate identity and bytes; packaged stock/default signed and physical acceptance are separate'}
     for arch in ('amd64','arm64'):
         desc=next(x for x in children if x['platform']['architecture']==arch)
         child=desc['digest']
@@ -111,8 +120,9 @@ def verify():
                     raw=pathlib.Path('licenses',f).read_bytes();assert (tree/'third-party'/f).read_bytes()==raw;third_hash[f]=sha(raw)
                 go_hash={f:sha((tree/'third-party'/f).read_bytes()) for f in go}
                 goroot=pathlib.Path(subprocess.check_output(['go','env','GOROOT'],text=True).strip())
+                stdlib_original={'go-stdlib-LICENSE.txt':'LICENSE','go-stdlib-PATENTS.txt':'PATENTS'}
                 for f in go:
-                    original=f.removeprefix('go-stdlib-');assert (tree/'third-party'/f).read_bytes()==(goroot/original).read_bytes()
+                    assert (tree/'third-party'/f).read_bytes()==(goroot/stdlib_original[f]).read_bytes()
                 app=(p/'app').read_bytes()
                 assert app[:4]==b'\x7fELF' and app[4:6]==bytes([2,1]) and struct.unpack_from('<H',app,18)[0]=={'amd64':62,'arm64':183}[arch]
                 app_digest=sha(app)
