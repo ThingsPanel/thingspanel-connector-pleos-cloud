@@ -6,7 +6,7 @@ import re
 import subprocess
 import sys
 
-SERVICES = ("backend", "mosquitto")
+SERVICES = (("backend", "backend"), ("broker-owner", "mosquitto"))
 SUBNET = "192.0.2.0/24"
 PRIMARY_SUBNET = "172.31.219.0/24"
 
@@ -26,6 +26,18 @@ def classify(raw):
 def fail(service, phase, code="invalid"):
     print(f"FAIL NET {service} {phase} {code}", flush=True)
     raise RuntimeError("fixture network gate failed")
+
+def namespace_matches(project, owner, child):
+    owner_id, child_id = owner.get("Id", ""), child.get("Id", "")
+    def labeled(x, service):
+        labels = x.get("Config", {}).get("Labels", {})
+        return (labels.get("com.docker.compose.project") == project and
+                labels.get("com.docker.compose.service") == service and
+                x.get("State", {}).get("Running") is True)
+    return (bool(re.fullmatch(r"[0-9a-f]{64}", owner_id)) and
+            bool(re.fullmatch(r"[0-9a-f]{64}", child_id)) and
+            owner_id != child_id and labeled(owner, "broker-owner") and labeled(child, "mosquitto") and
+            child.get("HostConfig", {}).get("NetworkMode") == "container:" + owner_id)
 
 def connect(project, proc=subprocess.run):
     if not re.fullmatch(r"tp819-ci-[0-9]+-[0-9]+", project):
@@ -59,7 +71,7 @@ def connect(project, proc=subprocess.run):
     if target.get("Containers"):
         fail("fixture", "network-membership")
     attached = set()
-    for service in SERVICES:
+    for service, alias in SERVICES:
         raw_id = call(service, "compose-lookup", "compose", "ps", "-q", service).strip()
         if not re.fullmatch(r"[0-9a-f]{12}|[0-9a-f]{64}", raw_id):
             fail(service, "compose-id")
@@ -73,17 +85,29 @@ def connect(project, proc=subprocess.run):
                 x.get("State", {}).get("Running") is True and set(nets) == {primary} and
                 cid in network(primary, False, PRIMARY_SUBNET).get("Containers", {})):
             fail(service, "container-identity")
+        if service == "broker-owner":
+            child_id = call("mosquitto", "compose-lookup", "compose", "ps", "-q", "mosquitto").strip()
+            if not re.fullmatch(r"[0-9a-f]{12}|[0-9a-f]{64}", child_id):
+                fail("mosquitto", "compose-id")
+            child = inspect("mosquitto", "container-inspect", "inspect", child_id)
+            if not child.get("Id", "").startswith(child_id) or not namespace_matches(project, x, child):
+                fail("mosquitto", "shared-namespace")
+            print("PASS NET mosquitto shared-namespace", flush=True)
         print(f"PASS NET {service} identity", flush=True)
-        call(service, "connect", "network", "connect", "--alias", service, fixture, cid)
+        call(service, "connect", "network", "connect", "--alias", alias, fixture, cid)
         # Read back same full container ID and target membership; never repeat connect.
         x = inspect(service, "post-inspect", "inspect", cid)
         nets = x.get("NetworkSettings", {}).get("Networks", {})
         attached.add(cid)
         if not (x.get("Id") == cid and x.get("State", {}).get("Running") is True and
                 set(nets) == {primary, fixture} and
-                service in (nets[fixture].get("Aliases") or []) and
+                alias in (nets[fixture].get("Aliases") or []) and
                 set(network(fixture, True, SUBNET).get("Containers", {})) == attached):
             fail(service, "post-membership")
+        if service == "broker-owner":
+            child = inspect("mosquitto", "post-inspect", "inspect", child["Id"])
+            if not namespace_matches(project, x, child):
+                fail("mosquitto", "shared-namespace")
         print(f"PASS NET {service} connected", flush=True)
 
 if __name__ == "__main__":

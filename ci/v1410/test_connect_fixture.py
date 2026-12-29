@@ -9,11 +9,12 @@ from connect_fixture import connect
 P = "tp819-ci-1234-1"
 MAIN = P + "_thingspanel_network"
 NET = P + "_p038_fixture"
-ID = {"backend": "a" * 64, "mosquitto": "b" * 64}
+ID = {"backend": "a" * 64, "broker-owner": "b" * 64, "mosquitto": "c" * 64}
 
 class Fixture:
-    def __init__(self, short=False, wrong_label=False, fail_connect=False, wrong_post=False):
+    def __init__(self, short=False, wrong_label=False, fail_connect=False, wrong_post=False, wrong_owner=False, wrong_child_label=False):
         self.short, self.wrong_label, self.fail_connect, self.wrong_post = short, wrong_label, fail_connect, wrong_post
+        self.wrong_owner, self.wrong_child_label = wrong_owner, wrong_child_label
         self.attached = []
         self.calls = []
     def __call__(self, args, **kwargs):
@@ -26,7 +27,7 @@ class Fixture:
             fixture = name == NET
             val = [{"Name": name, "Driver": "bridge", "Internal": fixture,
                     "EnableIPv6": False, "IPAM": {"Config": [{"Subnet": "192.0.2.0/24" if fixture else "172.31.219.0/24"}]},
-                    "Containers": {i: {} for i in (self.attached if fixture else ID.values())}}]
+                    "Containers": {i: {} for i in (self.attached if fixture else (ID["backend"], ID["broker-owner"]))}}]
             out = json.dumps(val)
         elif cmd[:3] == ["compose", "ps", "-q"]:
             service = cmd[3]
@@ -34,15 +35,17 @@ class Fixture:
         elif cmd[0] == "inspect":
             service = next(k for k, v in ID.items() if v.startswith(cmd[1]))
             cid = ID[service]
-            nets = {MAIN: {"Aliases": [service]}}
+            alias = "mosquitto" if service == "broker-owner" else service
+            nets = {} if service=="mosquitto" else {MAIN: {"Aliases": [alias]}}
             if cid in self.attached:
-                nets[NET] = {"Aliases": ["wrong"] if self.wrong_post else [service]}
+                nets[NET] = {"Aliases": ["wrong"] if self.wrong_post else [alias]}
+            mode = "container:" + ("d"*64 if self.wrong_owner else ID["broker-owner"]) if service=="mosquitto" else MAIN
             val = [{"Id": cid, "State": {"Running": True}, "Config": {"Labels": {
                 "com.docker.compose.project": "other" if self.wrong_label else P,
-                "com.docker.compose.service": service}}, "NetworkSettings": {"Networks": nets}}]
+                "com.docker.compose.service": "wrong" if service=="mosquitto" and self.wrong_child_label else service}}, "HostConfig": {"NetworkMode": mode}, "NetworkSettings": {"Networks": nets}}]
             out = json.dumps(val)
         elif cmd[:2] == ["network", "connect"]:
-            assert cmd[2] == "--alias" and cmd[4] == NET and cmd[5] == ID[cmd[3]]
+            assert cmd[2] == "--alias" and cmd[4] == NET and cmd[5] == ID["broker-owner" if cmd[3]=="mosquitto" else cmd[3]]
             if self.fail_connect:
                 return subprocess.CompletedProcess(args, 1, "", "failed to set up endpoint: private diagnostic must never appear")
             self.attached.append(cmd[5])
@@ -68,7 +71,20 @@ class Tests(unittest.TestCase):
             f = Fixture(short=short)
             out = self.invoke(f)
             self.assertEqual(len(f.writes()), 2)
-            self.assertIn("PASS NET mosquitto connected", out)
+            self.assertIn("PASS NET mosquitto shared-namespace", out)
+            self.assertIn("PASS NET broker-owner connected", out)
+            self.assertEqual(f.writes()[1][-1],ID["broker-owner"])
+            self.assertNotIn(ID["mosquitto"], [w[-1] for w in f.writes()])
+    def test_wrong_namespace_owner_denies_broker_attach(self):
+        f = Fixture(wrong_owner=True)
+        out = self.invoke(f, True)
+        self.assertIn("FAIL NET mosquitto shared-namespace invalid", out)
+        self.assertEqual(len(f.writes()), 1)
+    def test_wrong_child_label_denies_broker_attach(self):
+        f = Fixture(wrong_child_label=True)
+        out = self.invoke(f, True)
+        self.assertIn("FAIL NET mosquitto shared-namespace invalid", out)
+        self.assertEqual(len(f.writes()), 1)
     def test_foreign_label_denied_without_connect(self):
         f = Fixture(wrong_label=True)
         out = self.invoke(f, True)

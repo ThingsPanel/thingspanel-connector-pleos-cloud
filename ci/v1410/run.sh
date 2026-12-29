@@ -35,10 +35,10 @@ PYDIAG
   fi
   # Only fixed, nonsecret, predetermined gates can enter evidence.
   if [[ -f "$BASE/private/fixture-bridge-endpoints.log" ]]; then
-    grep -E '^(PASS NET (backend|mosquitto) (identity|connected)|FAIL NET (fixture|backend|mosquitto) (project|network-inspect|network-policy|network-membership|compose-lookup|compose-id|container-inspect|container-identity|connect|post-inspect|post-membership) (invalid|transport|not-found|already-attached|permission|route-address|connectivity|other))$' "$BASE/private/fixture-bridge-endpoints.log" >> "$E" || true
+    grep -E '^(PASS NET (backend|broker-owner) (identity|connected)|PASS NET mosquitto shared-namespace|FAIL NET (fixture|backend|broker-owner|mosquitto) (project|network-inspect|network-policy|network-membership|compose-lookup|compose-id|container-inspect|container-identity|shared-namespace|connect|post-inspect|post-membership) (invalid|transport|not-found|already-attached|permission|route-address|connectivity|other))$' "$BASE/private/fixture-bridge-endpoints.log" >> "$E" || true
   fi
   for log in "$BASE/private/actual-owner-install.log" "$BASE/private/actual-owner-discovery-bind.log" "$BASE/private/actual-current-history-online-unbind.log"; do
-    if [[ -f "$log" ]]; then grep -E '^PASS GATE (signed catalog secret field contract and opt-out installation refused|missing secret pending config and zero upstream|actual enabled install and secret keys only in API|actual rootless runtime with secret injection and no pre-access upstream|actual runtime only on internal bridge and exact local DNS endpoints|scoped installation database row contains names not secret values|actual tenant voucher form excludes cloud credentials|wrong ref opt-out and foreign tenant no discovery or upstream|foreign forged binding rejected or no telemetry and zero upstream|legitimate owner identity cache from actual TLS fixture|copied reference cannot trigger upstream or expose cloud secrets|actual owner bound identity and foreign detail denied|six fresh actual current measurements|six actual history measurements|owner online actual status|foreign tenant no current data|independent fixture status count and zero mutations|owner unbound access revoked and no later upstream|actual backend Agent logs contain no fixture secrets)$' "$log" >> "$E" || true; fi
+    if [[ -f "$log" ]]; then grep -E '^PASS GATE (signed catalog secret field contract and opt-out installation refused|missing secret pending config and zero upstream|actual enabled install and secret keys only in API|actual rootless runtime with secret injection and no pre-access upstream|actual runtime only on internal bridge and exact local DNS endpoints|actual broker shared namespace preserved after stock scope refresh|scoped installation database row contains names not secret values|actual tenant voucher form excludes cloud credentials|wrong ref opt-out and foreign tenant no discovery or upstream|foreign forged binding rejected or no telemetry and zero upstream|legitimate owner identity cache from actual TLS fixture|copied reference cannot trigger upstream or expose cloud secrets|actual owner bound identity and foreign detail denied|six fresh actual current measurements|six actual history measurements|owner online actual status|foreign tenant no current data|independent fixture status count and zero mutations|owner unbound access revoked and no later upstream|actual backend Agent logs contain no fixture secrets)$' "$log" >> "$E" || true; fi
   done
   # Stop any Agent-prepared container matching the test-only image and this unique network before removing fixture DNS.
   python3 - <<'PYCLEAN' >/dev/null 2>&1
@@ -215,8 +215,9 @@ step fixture-bridge-endpoints python3 "$CI/connect_fixture.py"
 step start-simulator docker run -d --name "$TP819_PROJECT-simulator" --network "$FIXTURE_NET" --network-alias api.pleos.ai --ip 192.0.2.240 --user 65534:65534 --read-only --cap-drop ALL --security-opt no-new-privileges --sysctl net.ipv4.ip_unprivileged_port_start=0 --mount "type=bind,source=$BASE/private/fixture/simulator,target=/app,readonly" --mount "type=bind,source=$BASE/private/fixture/config.json,target=/fixture/config.json,readonly" --mount "type=bind,source=$BASE/private/fixture/server.pem,target=/fixture/server.pem,readonly" --mount "type=bind,source=$BASE/private/fixture/server.key,target=/fixture/server.key,readonly" --entrypoint /app alpine@sha256:bc21487101ae47172509130ee1092cc273a831968d64b617776d1f69c81e42ab
 STAGE=fixture-no-egress
 # Inspect both bridges and exact endpoint set; the notification/frontend remain stock.
-python3 - <<'PY' > "$BASE/private/fixture-no-egress.log" 2>&1
+PYTHONPATH="$CI" python3 - <<'PY' > "$BASE/private/fixture-no-egress.log" 2>&1
 import os,subprocess,json
+from connect_fixture import namespace_matches
 p=os.environ['TP819_PROJECT']; main=p+'_thingspanel_network'; fixture=p+'_p038_fixture'
 def inspect_net(name):return json.loads(subprocess.check_output(['docker','network','inspect',name]))[0]
 def inspect_container(name):return json.loads(subprocess.check_output(['docker','inspect',name]))[0]
@@ -224,11 +225,14 @@ n=inspect_net(main);f=inspect_net(fixture)
 assert n['IPAM']['Config'][0]['Subnet']=='172.31.219.0/24'
 assert f['Internal'] is True and f['EnableIPv6'] is False and f['IPAM']['Config'][0]['Subnet']=='192.0.2.0/24'
 ids={}
-for name in ('backend','mosquitto'):
+for name,alias in (('backend','backend'),('broker-owner','mosquitto')):
  cid=subprocess.check_output(['docker','compose','ps','-q',name],text=True).strip()
- x=inspect_container(cid); nets=x['NetworkSettings']['Networks']
- assert set(nets)=={main,fixture} and name in nets[fixture]['Aliases']
+ x=inspect_container(cid); cid=x['Id']; nets=x['NetworkSettings']['Networks']
+ assert set(nets)=={main,fixture} and alias in nets[fixture]['Aliases']
  assert cid in n['Containers'] and cid in f['Containers']
+ if name=='broker-owner':
+  child=inspect_container(subprocess.check_output(['docker','compose','ps','-q','mosquitto'],text=True).strip())
+  assert namespace_matches(p,x,child)
  ids[cid]=name
 x=inspect_container(p+'-simulator');nets=x['NetworkSettings']['Networks']
 assert set(nets)=={fixture} and nets[fixture]['IPAddress']=='192.0.2.240'
@@ -240,7 +244,7 @@ for service in ('frontend','notification-core','notification-smtp','notification
  x=inspect_container(cid);assert x['State']['Running'] and set(x['NetworkSettings']['Networks'])=={main}
 PY
 iptables -C DOCKER-USER -s 192.0.2.0/24 ! -d 192.0.2.0/24 -m comment --comment "$TP819_PROJECT-p038-only" -j REJECT
-note 'PASS stock private network preserved; only backend/mosquitto dual-attached to internal fixture bridge; fixture TLS DNS and IPv4 outbound reject'
+note 'PASS stock private network preserved; only backend/broker-owner (shared mosquitto namespace) dual-attached to internal fixture bridge; fixture TLS DNS and IPv4 outbound reject'
 # Re-run the unmodified readiness gate after dual attachment, before any candidate starts.
 step verify-stock-after-fixture-network python3 config/native/prepare.py --verify
 # Sign only the isolated test catalog with a test root; never formal release.

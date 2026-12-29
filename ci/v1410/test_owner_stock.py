@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """One private owner, one fixture account. All identities generated during disposable stock run."""
 from lab_api import *
+from connect_fixture import namespace_matches
 import hashlib, math, re, subprocess, sys
 PROJECT=os.environ['TP819_PROJECT']
 PRIVATE=ROOT.parent/'private'
@@ -13,6 +14,19 @@ PROTO={'remote_id':EXT,'device_number':EXT}
 STATE='p038-stock-private.json'
 def gate(name): print('PASS GATE '+name,flush=True)
 def run(*args):return subprocess.check_output(args,stderr=subprocess.DEVNULL,text=True,timeout=35)
+def stock_endpoint(service):
+ target=run('docker','compose','ps','-q',service).strip()
+ assert re.fullmatch(r'[0-9a-f]{12}|[0-9a-f]{64}',target)
+ x=json.loads(run('docker','inspect','--format','{{json .}}',target))
+ assert re.fullmatch(r'[0-9a-f]{64}',x['Id']) and x['Id'].startswith(target)
+ labels=x['Config']['Labels'];assert labels['com.docker.compose.project']==PROJECT and labels['com.docker.compose.service']==service and x['State']['Running']
+ return x
+def stock_broker_endpoint():
+ owner=stock_endpoint('broker-owner');child=stock_endpoint('mosquitto')
+ assert namespace_matches(PROJECT,owner,child)
+ net=owner['NetworkSettings']['Networks']
+ assert set(net)=={PROJECT+'_thingspanel_network',PROJECT+'_p038_fixture'} and 'mosquitto' in net[PROJECT+'_p038_fixture']['Aliases']
+ return owner
 def counters():
  x=json.loads(run('docker','exec',PROJECT+'-simulator','/app','--counts'))
  assert set(x)=={'Login','List','Battery','Powertrain','Driving','Rejected','Mutation'} and all(type(v) is int and v>=0 for v in x.values())
@@ -108,9 +122,8 @@ if sys.argv[1]=='install':
  assert network['Internal'] is True and network['EnableIPv6'] is False
  endpoints={ 'api.pleos.ai':'192.0.2.240' }
  endpoint_ids=set()
- for service in ('backend','mosquitto'):
-  target=run('docker','compose','ps','-q',service).strip();endpoint_ids.add(target)
-  endpoint=json.loads(run('docker','inspect','--format','{{json .}}',target))['NetworkSettings']['Networks'][fixture]
+ for service,target in (('backend',stock_endpoint('backend')),('mosquitto',stock_broker_endpoint())):
+  endpoint_ids.add(target['Id']);endpoint=target['NetworkSettings']['Networks'][fixture]
   endpoints[service]=endpoint['IPAddress']
  sim=json.loads(run('docker','inspect','--format','{{json .}}',PROJECT+'-simulator'));endpoint_ids.add(sim['Id'])
  assert set(network['Containers'])==endpoint_ids|{cid}
@@ -167,6 +180,8 @@ elif sys.argv[1]=='bind':
  st.update({'device':d['id'],'access':good[0],'voucher':good[1],'foreign':foreign[0],'other':other,'bad':bad[0],'opt':opt[0]});save_private(STATE,st);gate('actual owner bound identity and foreign detail denied')
 elif sys.argv[1]=='readback':
  st=read_private(STATE);device=st['device'];ref=st['ref'];ot=login(st['other'])
+ # Original scope sync restarts owner and recreates shared mosquitto; verify the new child still uses exact owner.
+ stock_broker_endpoint();gate('actual broker shared namespace preserved after stock scope refresh')
  wait(lambda:actual_current(tenant,device));gate('six fresh actual current measurements')
  wait(lambda:actual_history(tenant,device));gate('six actual history measurements')
  wait(lambda:(lambda x:x.get('is_online')==1 and x.get('device_status')==1)(api('GET','/api/v1/device/online/status/'+device,tenant)));gate('owner online actual status')
