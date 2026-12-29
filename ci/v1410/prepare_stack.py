@@ -27,7 +27,7 @@ for line in ('    ports:\n    - ${TP_PORT_POSTGRES:-5555}:5432\n','    ports:\n 
  assert s.count(line)==1; s=s.replace(line,'')
 s,n=re.subn(r'(?m)^(    - )(\$\{(?:HTTP_PORT|TP_PORT_HTTP_ADAPTER|TP_PORT_MODBUS|TP_PORT_BACKEND|TP_PORT_THINGSVIS_API|TP_PORT_THINGSVIS_STUDIO|MQTT_PORT):-\d+\}:\d+)$',r'\g<1>127.0.0.1:\2',s)
 assert n==7,n
-assert s.endswith('    driver: bridge\n'); s+='    ipam:\n      config:\n      - subnet: 192.0.2.0/24\n'
+assert s.endswith('    driver: bridge\n'); s+='    ipam:\n      config:\n      - subnet: 172.31.219.0/24\n'
 f.write_text(s)
 password=secrets.token_hex(24)
 env={

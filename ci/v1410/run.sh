@@ -20,13 +20,13 @@ finish(){
   rc=$?; set +e
   if ((rc)); then note "FAIL $STAGE exit=$rc (private logs withheld; no later acceptance gates claimed)"; fi
   if [[ -f "$TP819_LAB_DIR/docker-compose.yml" && -f "$TP819_LAB_DIR/.env" ]]; then
-    if [[ "$STAGE" == start-official-stack ]]; then
+    if [[ "$STAGE" == start-official-stack || "$STAGE" == verify-official-platform || "$STAGE" == verify-stock-after-fixture-network ]]; then
       (cd "$TP819_LAB_DIR" && python3 - <<'PYDIAG'
 import subprocess,re
 # Classify only fixed error categories. Do not echo log lines or payloads.
-for service in ('broker-owner','notification-core','notification-smtp','notification-gateway','encore-api','backend','mosquitto','thingsvis-studio'):
+for service in ('frontend','broker-owner','notification-core','notification-smtp','notification-gateway','encore-api','backend','mosquitto','thingsvis-studio'):
  p=subprocess.run(['docker','compose','logs','--no-color','--tail','100',service],stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,text=True,timeout=12)
- for category,pattern in [('file-permission-denied',r'permission denied|operation not permitted'),('file-missing',r'no such file or directory'),('db-auth-failure',r'password authentication failed'),('connection-refused',r'connection refused'),('tls-error',r'x509:|tls:')]:
+ for category,pattern in [('file-permission-denied',r'permission denied|operation not permitted'),('file-missing',r'no such file or directory'),('db-auth-failure',r'password authentication failed'),('connection-refused',r'connection refused'),('tls-error',r'x509:|tls:'),('notification-plugin-endpoint',r'notification plugin endpoint is unavailable'),('nginx-upstream-resolution',r'host not found in upstream')]:
   if re.search(pattern,p.stdout,re.I): print(f'DIAG {service} {category}')
 PYDIAG
       ) 2>/dev/null >> "$E" || true
@@ -35,16 +35,16 @@ PYDIAG
   fi
   # Only fixed, nonsecret, predetermined gates can enter evidence.
   for log in "$BASE/private/actual-owner-install.log" "$BASE/private/actual-owner-discovery-bind.log" "$BASE/private/actual-current-history-online-unbind.log"; do
-    if [[ -f "$log" ]]; then grep -E '^PASS GATE (signed catalog secret field contract and opt-out installation refused|missing secret pending config and zero upstream|actual enabled install and secret keys only in API|actual rootless runtime with secret injection and no pre-access upstream|scoped installation database row contains names not secret values|actual tenant voucher form excludes cloud credentials|wrong ref opt-out and foreign tenant no discovery or upstream|foreign forged binding rejected or no telemetry and zero upstream|legitimate owner identity cache from actual TLS fixture|copied reference cannot trigger upstream or expose cloud secrets|actual owner bound identity and foreign detail denied|six fresh actual current measurements|six actual history measurements|owner online actual status|foreign tenant no current data|independent fixture status count and zero mutations|owner unbound access revoked and no later upstream|actual backend Agent logs contain no fixture secrets)$' "$log" >> "$E" || true; fi
+    if [[ -f "$log" ]]; then grep -E '^PASS GATE (signed catalog secret field contract and opt-out installation refused|missing secret pending config and zero upstream|actual enabled install and secret keys only in API|actual rootless runtime with secret injection and no pre-access upstream|actual runtime only on internal bridge and exact local DNS endpoints|scoped installation database row contains names not secret values|actual tenant voucher form excludes cloud credentials|wrong ref opt-out and foreign tenant no discovery or upstream|foreign forged binding rejected or no telemetry and zero upstream|legitimate owner identity cache from actual TLS fixture|copied reference cannot trigger upstream or expose cloud secrets|actual owner bound identity and foreign detail denied|six fresh actual current measurements|six actual history measurements|owner online actual status|foreign tenant no current data|independent fixture status count and zero mutations|owner unbound access revoked and no later upstream|actual backend Agent logs contain no fixture secrets)$' "$log" >> "$E" || true; fi
   done
   # Stop any Agent-prepared container matching the test-only image and this unique network before removing fixture DNS.
   python3 - <<'PYCLEAN' >/dev/null 2>&1
 import json,os,re,subprocess
-p=os.environ['TP819_PROJECT']; net=p+'_thingspanel_network'
+p=os.environ['TP819_PROJECT']; net=p+'_p038_fixture'
 try:
  expected=subprocess.check_output(['docker','image','inspect',p+'-p038:local','--format','{{.Id}}'],text=True).strip()
  n=json.loads(subprocess.check_output(['docker','network','inspect',net]))[0]
- assert n['Name']==net and n['IPAM']['Config'][0]['Subnet']=='192.0.2.0/24'
+ assert n['Name']==net and n['Internal'] is True and n['IPAM']['Config'][0]['Subnet']=='192.0.2.0/24'
  for cid,meta in n.get('Containers',{}).items():
   if not re.fullmatch('[0-9a-f]{64}',cid):continue
   x=json.loads(subprocess.check_output(['docker','inspect',cid]))[0]
@@ -58,9 +58,14 @@ PYCLEAN
   if [[ -f "$TP819_LAB_DIR/docker-compose.yml" && -f "$TP819_LAB_DIR/.env" ]]; then
     (cd "$TP819_LAB_DIR" && docker compose down --volumes --remove-orphans) > /dev/null 2>&1 || true
   fi
-  if [[ -f "$BASE/private/egress-deny-installed" ]]; then
-    if running=$(docker ps -q --filter "network=${TP819_PROJECT}_thingspanel_network" 2>/dev/null) && [[ -z "$running" ]]; then
-      iptables -D DOCKER-USER -s 192.0.2.0/24 ! -d 192.0.2.0/24 -m comment --comment "$TP819_PROJECT-p038-only" -j REJECT >/dev/null 2>&1 || true
+  # Remove only the exact isolated internal bridge after all network endpoints stopped.
+  if [[ -f "$BASE/private/fixture-network-created" ]]; then
+    if running=$(docker ps -q --filter "network=${TP819_PROJECT}_p038_fixture" 2>/dev/null) && [[ -z "$running" ]]; then
+      if docker network rm "${TP819_PROJECT}_p038_fixture" >/dev/null 2>&1; then
+        if [[ -f "$BASE/private/egress-deny-installed" ]]; then
+          iptables -D DOCKER-USER -s 192.0.2.0/24 ! -d 192.0.2.0/24 -m comment --comment "$TP819_PROJECT-p038-only" -j REJECT >/dev/null 2>&1 || true
+        fi
+      fi
     fi
   fi
   rm -rf -- "$BASE/private" "$TP819_LAB_DIR"
@@ -92,7 +97,7 @@ x=json.loads(subprocess.check_output(['docker','compose','config','--format','js
 assert not x['services']['postgres'].get('ports') and not x['services']['redis'].get('ports')
 for service in x['services'].values():
  for p in service.get('ports',[]): assert p.get('host_ip')=='127.0.0.1'
-assert x['networks']['thingspanel_network']['ipam']['config'][0]['subnet']=='192.0.2.0/24'
+assert x['networks']['thingspanel_network']['ipam']['config'][0]['subnet']=='172.31.219.0/24'
 PY
 note 'PASS Compose isolation (loopback only; private DB/Redis/network)'
 STAGE=native-private-file-ownership
@@ -190,23 +195,56 @@ step generate-fixture-credentials python3 - "$BASE/private/fixture/config.json" 
 import json,sys,secrets,pathlib
 p=pathlib.Path(sys.argv[1]);p.write_text(json.dumps({'Brand':'kia','ClientID':'synthetic-'+secrets.token_hex(10),'ClientSecret':'synthetic-'+secrets.token_hex(24),'VIN':'TST'+secrets.token_hex(7).upper()}));p.chmod(0o444)
 PY
-# The synthetic server has no published host ports. Only it owns private DNS alias api.pleos.ai.
-step start-simulator docker run -d --name "$TP819_PROJECT-simulator" --network "${TP819_PROJECT}_thingspanel_network" --network-alias api.pleos.ai --ip 192.0.2.240 --user 65534:65534 --read-only --cap-drop ALL --security-opt no-new-privileges --sysctl net.ipv4.ip_unprivileged_port_start=0 --mount "type=bind,source=$BASE/private/fixture/simulator,target=/app,readonly" --mount "type=bind,source=$BASE/private/fixture/config.json,target=/fixture/config.json,readonly" --mount "type=bind,source=$BASE/private/fixture/server.pem,target=/fixture/server.pem,readonly" --mount "type=bind,source=$BASE/private/fixture/server.key,target=/fixture/server.key,readonly" --entrypoint /app alpine@sha256:bc21487101ae47172509130ee1092cc273a831968d64b617776d1f69c81e42ab
-STAGE=fixture-no-egress
-# Guard the dedicated test subnet after pinned upstream pulls/builds have completed.
-# No global host setting or non-test subnet changed.
-python3 - <<'PY' > "$BASE/private/fixture-no-egress.log" 2>&1
-import os,subprocess,json
-p=os.environ['TP819_PROJECT'];n=json.loads(subprocess.check_output(['docker','network','inspect',p+'_thingspanel_network']))[0]
-assert n['EnableIPv6'] is False and n['IPAM']['Config'][0]['Subnet']=='192.0.2.0/24'
-f=json.loads(subprocess.check_output(['docker','inspect',p+'-simulator']))[0]
-assert f['NetworkSettings']['Networks'][p+'_thingspanel_network']['IPAddress']=='192.0.2.240'
-assert 'api.pleos.ai' in f['NetworkSettings']['Networks'][p+'_thingspanel_network']['Aliases']
-PY
+# Preserve the exact stock private subnet and original notification SSRF policy.
+# TEST-NET is rejected by the stock notification runtime; do not move notification/front
+# services to it. A separate internal bridge is used only by the synthetic candidate
+# and fixture, with two actual stock integration endpoints dual-attached after readiness.
+FIXTURE_NET="${TP819_PROJECT}_p038_fixture"
+STAGE=fixture-network-create
+if docker network inspect "$FIXTURE_NET" >/dev/null 2>&1; then exit 1; fi
+docker network create --driver bridge --internal --subnet 192.0.2.0/24 --ipv6=false "$FIXTURE_NET" > "$BASE/private/fixture-network-create.log" 2>&1
+touch "$BASE/private/fixture-network-created"
 iptables -I DOCKER-USER -s 192.0.2.0/24 ! -d 192.0.2.0/24 -m comment --comment "$TP819_PROJECT-p038-only" -j REJECT
 touch "$BASE/private/egress-deny-installed"
 iptables -C DOCKER-USER -s 192.0.2.0/24 ! -d 192.0.2.0/24 -m comment --comment "$TP819_PROJECT-p038-only" -j REJECT
-note 'PASS synthetic private DNS alias, fixture-only trusted CA and IPv4 outbound reject; no actual vendor access possible'
+STAGE=fixture-bridge-endpoints
+for service in backend mosquitto; do
+  cid=$(docker compose ps -q "$service")
+  [[ "$cid" =~ ^[0-9a-f]{64}$ ]]
+  docker network connect --alias "$service" "$FIXTURE_NET" "$cid" >> "$BASE/private/fixture-bridge-endpoints.log" 2>&1
+done
+# The synthetic server has no published host ports. Only it owns private DNS alias api.pleos.ai.
+step start-simulator docker run -d --name "$TP819_PROJECT-simulator" --network "$FIXTURE_NET" --network-alias api.pleos.ai --ip 192.0.2.240 --user 65534:65534 --read-only --cap-drop ALL --security-opt no-new-privileges --sysctl net.ipv4.ip_unprivileged_port_start=0 --mount "type=bind,source=$BASE/private/fixture/simulator,target=/app,readonly" --mount "type=bind,source=$BASE/private/fixture/config.json,target=/fixture/config.json,readonly" --mount "type=bind,source=$BASE/private/fixture/server.pem,target=/fixture/server.pem,readonly" --mount "type=bind,source=$BASE/private/fixture/server.key,target=/fixture/server.key,readonly" --entrypoint /app alpine@sha256:bc21487101ae47172509130ee1092cc273a831968d64b617776d1f69c81e42ab
+STAGE=fixture-no-egress
+# Inspect both bridges and exact endpoint set; the notification/frontend remain stock.
+python3 - <<'PY' > "$BASE/private/fixture-no-egress.log" 2>&1
+import os,subprocess,json
+p=os.environ['TP819_PROJECT']; main=p+'_thingspanel_network'; fixture=p+'_p038_fixture'
+def inspect_net(name):return json.loads(subprocess.check_output(['docker','network','inspect',name]))[0]
+def inspect_container(name):return json.loads(subprocess.check_output(['docker','inspect',name]))[0]
+n=inspect_net(main);f=inspect_net(fixture)
+assert n['IPAM']['Config'][0]['Subnet']=='172.31.219.0/24'
+assert f['Internal'] is True and f['EnableIPv6'] is False and f['IPAM']['Config'][0]['Subnet']=='192.0.2.0/24'
+ids={}
+for name in ('backend','mosquitto'):
+ cid=subprocess.check_output(['docker','compose','ps','-q',name],text=True).strip()
+ x=inspect_container(cid); nets=x['NetworkSettings']['Networks']
+ assert set(nets)=={main,fixture} and name in nets[fixture]['Aliases']
+ assert cid in n['Containers'] and cid in f['Containers']
+ ids[cid]=name
+x=inspect_container(p+'-simulator');nets=x['NetworkSettings']['Networks']
+assert set(nets)=={fixture} and nets[fixture]['IPAddress']=='192.0.2.240'
+assert 'api.pleos.ai' in nets[fixture]['Aliases']
+assert not x['HostConfig'].get('PortBindings')
+assert set(f['Containers'])==set(ids)|{x['Id']}
+for service in ('frontend','notification-core','notification-smtp','notification-unipush','notification-webhook'):
+ cid=subprocess.check_output(['docker','compose','ps','-q',service],text=True).strip()
+ x=inspect_container(cid);assert x['State']['Running'] and set(x['NetworkSettings']['Networks'])=={main}
+PY
+iptables -C DOCKER-USER -s 192.0.2.0/24 ! -d 192.0.2.0/24 -m comment --comment "$TP819_PROJECT-p038-only" -j REJECT
+note 'PASS stock private network preserved; only backend/mosquitto dual-attached to internal fixture bridge; fixture TLS DNS and IPv4 outbound reject'
+# Re-run the unmodified readiness gate after dual attachment, before any candidate starts.
+step verify-stock-after-fixture-network python3 config/native/prepare.py --verify
 # Sign only the isolated test catalog with a test root; never formal release.
 step lab-signing-key openssl genpkey -algorithm EC -pkeyopt ec_paramgen_curve:P-256 -out "$BASE/private/trust/lab-only-key.pem"
 step lab-public-root openssl pkey -in "$BASE/private/trust/lab-only-key.pem" -pubout -out "$BASE/private/trust/lab-only-root.pem"
@@ -216,7 +254,7 @@ p=json.load(open(sys.argv[1]));p.pop('delivery',None);p['image_id']=sys.argv[3];
 PY
 step lab-sign-catalog python3 tools/plugin_catalog.py publish --key "$BASE/private/trust/lab-only-key.pem" --out "$BASE/private/catalog" --version "$TP819_PROJECT" --plugin-file "$BASE/private/catalog-entry.json"
 step lab-verify-catalog python3 tools/plugin_catalog.py verify --trust-root "$BASE/private/trust/lab-only-root.pem" --catalog "$BASE/private/catalog/plugin-catalog.json"
-step start-official-agent python3 tools/agent_host.py up --stack-dir "$PWD" --agent-dir "$PWD/.tp-agent" --agent-bin "$BASE/private/tp-agent-linux-amd64" --catalog "$BASE/private/catalog/plugin-catalog.json" --trust-root "$BASE/private/trust/lab-only-root.pem" --agent-image 'registry.cn-hangzhou.aliyuncs.com/thingspanel/thingspanel-go@sha256:eb1409e8804845420f634a74c314ffc6debd580e52c19d4e6ce8cb8d8e7b0281' --network "${TP819_PROJECT}_thingspanel_network" --defer-scope-watcher
+step start-official-agent python3 tools/agent_host.py up --stack-dir "$PWD" --agent-dir "$PWD/.tp-agent" --agent-bin "$BASE/private/tp-agent-linux-amd64" --catalog "$BASE/private/catalog/plugin-catalog.json" --trust-root "$BASE/private/trust/lab-only-root.pem" --agent-image 'registry.cn-hangzhou.aliyuncs.com/thingspanel/thingspanel-go@sha256:eb1409e8804845420f634a74c314ffc6debd580e52c19d4e6ce8cb8d8e7b0281' --network "$FIXTURE_NET" --defer-scope-watcher
 step actual-owner-install python3 "$CI/test_owner_stock.py" install
 step actual-owner-discovery-bind python3 "$CI/test_owner_stock.py" bind
 step refresh-broker-scope python3 tools/scope_sync.py once --stack-dir "$PWD"

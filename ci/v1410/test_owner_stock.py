@@ -100,6 +100,27 @@ if sys.argv[1]=='install':
  assert all(env.get(k)==v for k,v in values.items()) and env['SSL_CERT_FILE']=='/fixture-ca.pem' and env['SSL_CERT_DIR']=='/fixture-empty-roots' and env['SERVICE_SYNC_INTERVAL']=='10s'
  assert run('docker','exec',cid,'id','-u').strip()=='65534'
  quiet(before,23);gate('actual rootless runtime with secret injection and no pre-access upstream')
+ # Use actual Agent-prepared container network and DNS, not only declared catalog config.
+ fixture=PROJECT+'_p038_fixture';nets=x['NetworkSettings']['Networks']
+ assert set(nets)=={fixture} and 'pleos-cloud' in nets[fixture]['Aliases']
+ assert env['THINGSPANEL_BACKEND_URL']=='http://backend:9999' and env['TP_MQTT_BROKER']=='tcp://mosquitto:1883'
+ network=json.loads(run('docker','network','inspect',fixture))[0]
+ assert network['Internal'] is True and network['EnableIPv6'] is False
+ endpoints={ 'api.pleos.ai':'192.0.2.240' }
+ endpoint_ids=set()
+ for service in ('backend','mosquitto'):
+  target=run('docker','compose','ps','-q',service).strip();endpoint_ids.add(target)
+  endpoint=json.loads(run('docker','inspect','--format','{{json .}}',target))['NetworkSettings']['Networks'][fixture]
+  endpoints[service]=endpoint['IPAddress']
+ sim=json.loads(run('docker','inspect','--format','{{json .}}',PROJECT+'-simulator'));endpoint_ids.add(sim['Id'])
+ assert set(network['Containers'])==endpoint_ids|{cid}
+ for name,ip in endpoints.items():
+  answer=run('docker','exec',cid,'/bin/busybox','nslookup','-type=A',name,'127.0.0.11')
+  # Separate DNS server address from answer; require only the inspected target.
+  body=answer.split('Name:',1)[1]
+  assert set(re.findall(r'(?m)^Address(?: [0-9]+)?:\s+([0-9.]+)\s*$',body))=={ip}
+ gate('actual runtime only on internal bridge and exact local DNS endpoints')
+
  # Read-only installation row for this exact synthetic plugin. No raw row in stdout.
  sql="BEGIN READ ONLY; SELECT json_build_object('config',config_public,'keys',secret_keys) FROM plugin_installations WHERE plugin_id='pleos-cloud'; COMMIT;"
  raw=run('docker','compose','exec','-T','postgres','sh','-ec','PGPASSWORD="$POSTGRES_PASSWORD" exec psql -X -qAt -h 127.0.0.1 -U "$POSTGRES_USER" -d "$POSTGRES_DB" -v ON_ERROR_STOP=1 "$@"','psql','-c',sql)
