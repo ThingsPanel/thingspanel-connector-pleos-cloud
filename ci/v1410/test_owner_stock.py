@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """One private owner, one fixture account. All identities generated during disposable stock run."""
 from lab_api import *
+from connect_fixture import namespace_matches
+from install_db_gate import read as read_install_db, GateError
 import hashlib, math, re, subprocess, sys
 PROJECT=os.environ['TP819_PROJECT']
 PRIVATE=ROOT.parent/'private'
@@ -13,6 +15,19 @@ PROTO={'remote_id':EXT,'device_number':EXT}
 STATE='p038-stock-private.json'
 def gate(name): print('PASS GATE '+name,flush=True)
 def run(*args):return subprocess.check_output(args,stderr=subprocess.DEVNULL,text=True,timeout=35)
+def stock_endpoint(service):
+ target=run('docker','compose','ps','-q',service).strip()
+ assert re.fullmatch(r'[0-9a-f]{12}|[0-9a-f]{64}',target)
+ x=json.loads(run('docker','inspect','--format','{{json .}}',target))
+ assert re.fullmatch(r'[0-9a-f]{64}',x['Id']) and x['Id'].startswith(target)
+ labels=x['Config']['Labels'];assert labels['com.docker.compose.project']==PROJECT and labels['com.docker.compose.service']==service and x['State']['Running']
+ return x
+def stock_broker_endpoint():
+ owner=stock_endpoint('broker-owner');child=stock_endpoint('mosquitto')
+ assert namespace_matches(PROJECT,owner,child)
+ net=owner['NetworkSettings']['Networks']
+ assert set(net)=={PROJECT+'_thingspanel_network',PROJECT+'_p038_fixture'} and 'mosquitto' in net[PROJECT+'_p038_fixture']['Aliases']
+ return owner
 def counters():
  x=json.loads(run('docker','exec',PROJECT+'-simulator','/app','--counts'))
  assert set(x)=={'Login','List','Battery','Powertrain','Driving','Rejected','Mutation'} and all(type(v) is int and v>=0 for v in x.values())
@@ -100,10 +115,33 @@ if sys.argv[1]=='install':
  assert all(env.get(k)==v for k,v in values.items()) and env['SSL_CERT_FILE']=='/fixture-ca.pem' and env['SSL_CERT_DIR']=='/fixture-empty-roots' and env['SERVICE_SYNC_INTERVAL']=='10s'
  assert run('docker','exec',cid,'id','-u').strip()=='65534'
  quiet(before,23);gate('actual rootless runtime with secret injection and no pre-access upstream')
- # Read-only installation row for this exact synthetic plugin. No raw row in stdout.
- sql="BEGIN READ ONLY; SELECT json_build_object('config',config_public,'keys',secret_keys) FROM plugin_installations WHERE plugin_id='pleos-cloud'; COMMIT;"
- raw=run('docker','compose','exec','-T','postgres','sh','-ec','PGPASSWORD="$POSTGRES_PASSWORD" exec psql -X -qAt -h 127.0.0.1 -U "$POSTGRES_USER" -d "$POSTGRES_DB" -v ON_ERROR_STOP=1 "$@"','psql','-c',sql)
- rows=[json.loads(l) for l in raw.splitlines() if l.startswith('{')];assert len(rows)==1;no_values(rows[0],ref);assert set(json.loads(rows[0]['keys']))==SECRET_KEYS and json.loads(rows[0]['config'])=={'PLEOS_OWNER_TENANT_ID':owner,'PLEOS_OWNER_BRAND':F['Brand'],'PLEOS_PRIVATE_PROTOTYPE':'owner-self-hosted'}
+ # Use actual Agent-prepared container network and DNS, not only declared catalog config.
+ fixture=PROJECT+'_p038_fixture';nets=x['NetworkSettings']['Networks']
+ assert set(nets)=={fixture} and 'pleos-cloud' in nets[fixture]['Aliases']
+ assert env['THINGSPANEL_BACKEND_URL']=='http://backend:9999' and env['TP_MQTT_BROKER']=='tcp://mosquitto:1883'
+ network=json.loads(run('docker','network','inspect',fixture))[0]
+ assert network['Internal'] is True and network['EnableIPv6'] is False
+ endpoints={ 'api.pleos.ai':'192.0.2.240' }
+ endpoint_ids=set()
+ for service,target in (('backend',stock_endpoint('backend')),('mosquitto',stock_broker_endpoint())):
+  endpoint_ids.add(target['Id']);endpoint=target['NetworkSettings']['Networks'][fixture]
+  endpoints[service]=endpoint['IPAddress']
+ sim=json.loads(run('docker','inspect','--format','{{json .}}',PROJECT+'-simulator'));endpoint_ids.add(sim['Id'])
+ assert set(network['Containers'])==endpoint_ids|{cid}
+ for name,ip in endpoints.items():
+  answer=run('docker','exec',cid,'/bin/busybox','nslookup','-type=A',name,'127.0.0.11')
+  # Separate DNS server address from answer; require only the inspected target.
+  body=answer.split('Name:',1)[1]
+  assert set(re.findall(r'(?m)^Address(?: [0-9]+)?:\s+([0-9.]+)\s*$',body))=={ip}
+ gate('actual runtime only on internal bridge and exact local DNS endpoints')
+
+ # Read-only exact platform-admin installation row (same ID returned by API).
+ try:
+  read_install_db(install_id,row['config'],set(row['secrets_set']),
+                  [F['ClientID'],F['ClientSecret'],F['VIN'],ref,'fixture-pleos-token-only','private-fixture-never-forward'])
+ except GateError as err:
+  print('FAIL DB GATE '+str(err),flush=True)
+  raise RuntimeError('scoped DB check failed') from None
  gate('scoped installation database row contains names not secret values')
  save_private(STATE,{'ref':ref,'owner':owner,'install_id':install_id,'cid':cid})
 elif sys.argv[1]=='bind':
@@ -146,6 +184,8 @@ elif sys.argv[1]=='bind':
  st.update({'device':d['id'],'access':good[0],'voucher':good[1],'foreign':foreign[0],'other':other,'bad':bad[0],'opt':opt[0]});save_private(STATE,st);gate('actual owner bound identity and foreign detail denied')
 elif sys.argv[1]=='readback':
  st=read_private(STATE);device=st['device'];ref=st['ref'];ot=login(st['other'])
+ # Original scope sync restarts owner and recreates shared mosquitto; verify the new child still uses exact owner.
+ stock_broker_endpoint();gate('actual broker shared namespace preserved after stock scope refresh')
  wait(lambda:actual_current(tenant,device));gate('six fresh actual current measurements')
  wait(lambda:actual_history(tenant,device));gate('six actual history measurements')
  wait(lambda:(lambda x:x.get('is_online')==1 and x.get('device_status')==1)(api('GET','/api/v1/device/online/status/'+device,tenant)));gate('owner online actual status')
