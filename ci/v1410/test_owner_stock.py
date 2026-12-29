@@ -2,6 +2,7 @@
 """One private owner, one fixture account. All identities generated during disposable stock run."""
 from lab_api import *
 from connect_fixture import namespace_matches
+from install_db_gate import read as read_install_db, GateError
 import hashlib, math, re, subprocess, sys
 PROJECT=os.environ['TP819_PROJECT']
 PRIVATE=ROOT.parent/'private'
@@ -134,10 +135,13 @@ if sys.argv[1]=='install':
   assert set(re.findall(r'(?m)^Address(?: [0-9]+)?:\s+([0-9.]+)\s*$',body))=={ip}
  gate('actual runtime only on internal bridge and exact local DNS endpoints')
 
- # Read-only installation row for this exact synthetic plugin. No raw row in stdout.
- sql="BEGIN READ ONLY; SELECT json_build_object('config',config_public,'keys',secret_keys) FROM plugin_installations WHERE plugin_id='pleos-cloud'; COMMIT;"
- raw=run('docker','compose','exec','-T','postgres','sh','-ec','PGPASSWORD="$POSTGRES_PASSWORD" exec psql -X -qAt -h 127.0.0.1 -U "$POSTGRES_USER" -d "$POSTGRES_DB" -v ON_ERROR_STOP=1 "$@"','psql','-c',sql)
- rows=[json.loads(l) for l in raw.splitlines() if l.startswith('{')];assert len(rows)==1;no_values(rows[0],ref);assert set(json.loads(rows[0]['keys']))==SECRET_KEYS and json.loads(rows[0]['config'])=={'PLEOS_OWNER_TENANT_ID':owner,'PLEOS_OWNER_BRAND':F['Brand'],'PLEOS_PRIVATE_PROTOTYPE':'owner-self-hosted'}
+ # Read-only exact platform-admin installation row (same ID returned by API).
+ try:
+  read_install_db(install_id,row['config'],set(row['secrets_set']),
+                  [F['ClientID'],F['ClientSecret'],F['VIN'],ref,'fixture-pleos-token-only','private-fixture-never-forward'])
+ except GateError as err:
+  print('FAIL DB GATE '+str(err),flush=True)
+  raise RuntimeError('scoped DB check failed') from None
  gate('scoped installation database row contains names not secret values')
  save_private(STATE,{'ref':ref,'owner':owner,'install_id':install_id,'cid':cid})
 elif sys.argv[1]=='bind':

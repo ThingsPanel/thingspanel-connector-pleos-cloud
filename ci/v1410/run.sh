@@ -34,6 +34,9 @@ PYDIAG
     (cd "$TP819_LAB_DIR" && docker compose ps --format '{{.Service}} {{.State}} {{.Health}}') 2>/dev/null >> "$E"
   fi
   # Only fixed, nonsecret, predetermined gates can enter evidence.
+  if [[ -f "$BASE/private/actual-owner-install.log" ]]; then
+    grep -E '^FAIL DB GATE (invalid-install-id|query-transport|query-relation|query-column|query-auth|query-exit|row-count|row-json|row-shape|row-identity|text-json-shape|text-json-parse|forbidden-value|key-set|public-config)$' "$BASE/private/actual-owner-install.log" >> "$E" || true
+  fi
   if [[ -f "$BASE/private/fixture-bridge-endpoints.log" ]]; then
     grep -E '^(PASS NET (backend|broker-owner) (identity|connected)|PASS NET mosquitto shared-namespace|FAIL NET (fixture|backend|broker-owner|mosquitto) (project|network-inspect|network-policy|network-membership|compose-lookup|compose-id|container-inspect|container-identity|shared-namespace|connect|post-inspect|post-membership) (invalid|transport|not-found|already-attached|permission|route-address|connectivity|other))$' "$BASE/private/fixture-bridge-endpoints.log" >> "$E" || true
   fi
