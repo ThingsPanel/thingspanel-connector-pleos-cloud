@@ -5,6 +5,7 @@ from connect_fixture import namespace_matches
 from install_db_gate import read as read_install_db, GateError
 import hashlib, math, re, subprocess, sys
 PROJECT=os.environ['TP819_PROJECT']
+MODE=os.environ.get('TP819_ACCEPTANCE_MODE','source')
 PRIVATE=ROOT.parent/'private'
 F=json.loads((PRIVATE/'fixture/config.json').read_text())
 SECRET_KEYS={'PLEOS_OWNER_CLIENT_ID_SECRET','PLEOS_OWNER_CLIENT_SECRET','PLEOS_OWNER_VIN_SECRET','PLEOS_OWNER_REFERENCE_SECRET'}
@@ -112,7 +113,14 @@ if sys.argv[1]=='install':
  expected_image=run('docker','image','inspect',PROJECT+'-p038:local','--format','{{.Id}}').strip();assert x['Image']==expected_image
  assert x['HostConfig']['ReadonlyRootfs'] and 'ALL' in x['HostConfig']['CapDrop'] and not x['Mounts'] and x['HostConfig']['LogConfig']['Type']=='none'
  env=dict(v.split('=',1) for v in x['Config']['Env'] if '=' in v)
- assert all(env.get(k)==v for k,v in values.items()) and env['SSL_CERT_FILE']=='/fixture-ca.pem' and env['SSL_CERT_DIR']=='/fixture-empty-roots' and env['SERVICE_SYNC_INTERVAL']=='10s'
+ assert all(env.get(k)==v for k,v in values.items()) and env['SERVICE_SYNC_INTERVAL']=='10s'
+ if MODE=='raw':
+  assert 'SSL_CERT_FILE' not in env and 'SSL_CERT_DIR' not in env and x['Image']==os.environ['TP819_CANDIDATE_CONFIG']
+ else:
+  assert env['SSL_CERT_FILE']=='/fixture-ca.pem' and env['SSL_CERT_DIR']=='/fixture-empty-roots'
+ if MODE!='source':
+  assert 'sha256:'+run('docker','exec',cid,'sha256sum','/app').split()[0]==os.environ['TP819_CANDIDATE_APP']
+  gate('exact packaged app digest in actual runtime')
  assert run('docker','exec',cid,'id','-u').strip()=='65534'
  quiet(before,23);gate('actual rootless runtime with secret injection and no pre-access upstream')
  # Use actual Agent-prepared container network and DNS, not only declared catalog config.
@@ -143,7 +151,16 @@ if sys.argv[1]=='install':
   print('FAIL DB GATE '+str(err),flush=True)
   raise RuntimeError('scoped DB check failed') from None
  gate('scoped installation database row contains names not secret values')
- save_private(STATE,{'ref':ref,'owner':owner,'install_id':install_id,'cid':cid})
+ if MODE=='raw':
+  plugin=api('GET','/api/v1/service/plugin/info',tenant,query={'service_identifier':'pleos-cloud'})
+  accesses=api('GET','/api/v1/service/access/list',tenant,query={'service_plugin_id':plugin['id'],'page':1,'page_size':100})['list']
+  assert accesses==[]
+  quiet(before,33)
+  for args in [['docker','compose','logs','--no-color','backend'],['docker','logs','tp-agent-'+PROJECT]]:
+   no_values(run(*args),ref)
+  gate('exact raw packaged image healthy and zero upstream without fixture trust')
+ else:
+  save_private(STATE,{'ref':ref,'owner':owner,'install_id':install_id,'cid':cid})
 elif sys.argv[1]=='bind':
  st=read_private(STATE);ref=st['ref'];owner=st['owner'];before=counters();assert all(v==0 for v in before.values())
  other={'email':'tp819-p038-other@example.invalid','password':'Aa9!'+secrets.token_hex(12)}
