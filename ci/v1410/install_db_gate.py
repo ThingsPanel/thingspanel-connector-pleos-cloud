@@ -15,10 +15,12 @@ def query(install_id):
     if not isinstance(install_id, str) or not re.fullmatch(ID_PATTERN, install_id):
         fail("invalid-install-id")
     # Exact synthetic admin installation only; UUID validated before interpolation.
-    return ("BEGIN READ ONLY; SELECT json_build_object("
+    # Stock psql14 prints only the final command result for a multi-query -c.
+    # One session, three individual -c requests keeps the SELECT and read-only transaction.
+    return ("BEGIN READ ONLY", "SELECT json_build_object("
             "'id',id,'tenant_id',tenant_id,'plugin_id',plugin_id,'state',state,"
             "'config',config_public,'keys',secret_keys) FROM plugin_installations "
-            "WHERE id='" + install_id + "' AND tenant_id='' AND plugin_id='pleos-cloud'; COMMIT;")
+            "WHERE id='" + install_id + "' AND tenant_id='' AND plugin_id='pleos-cloud'", "COMMIT")
 
 def check(raw, install_id, public, expected_keys, forbidden):
     # No actual database content is printed. Ensure raw output contains no value even
@@ -54,11 +56,11 @@ def check(raw, install_id, public, expected_keys, forbidden):
         fail("public-config")
 
 def read(install_id, public, expected_keys, forbidden, proc=subprocess.run):
-    sql = query(install_id)
+    begin, select, commit = query(install_id)
     try:
         result = proc(["docker", "compose", "exec", "-T", "postgres", "sh", "-ec",
                        'PGPASSWORD="$POSTGRES_PASSWORD" exec psql -X -qAt -w -h 127.0.0.1 -U "$POSTGRES_USER" -d "$POSTGRES_DB" -v ON_ERROR_STOP=1 "$@"',
-                       "psql", "-c", sql], capture_output=True, text=True, timeout=35)
+                       "psql", "-c", begin, "-c", select, "-c", commit], capture_output=True, text=True, timeout=35)
     except (OSError, subprocess.SubprocessError):
         fail("query-transport")
     # stdout/stderr kept solely inside the process and never emitted.
