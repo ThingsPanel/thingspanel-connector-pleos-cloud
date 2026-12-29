@@ -34,6 +34,9 @@ PYDIAG
     (cd "$TP819_LAB_DIR" && docker compose ps --format '{{.Service}} {{.State}} {{.Health}}') 2>/dev/null >> "$E"
   fi
   # Only fixed, nonsecret, predetermined gates can enter evidence.
+  if [[ -f "$BASE/private/fixture-bridge-endpoints.log" ]]; then
+    grep -E '^(PASS NET (backend|mosquitto) (identity|connected)|FAIL NET (fixture|backend|mosquitto) (project|network-inspect|network-policy|network-membership|compose-lookup|compose-id|container-inspect|container-identity|connect|post-inspect|post-membership) (invalid|transport|not-found|already-attached|permission|route-address|connectivity|other))$' "$BASE/private/fixture-bridge-endpoints.log" >> "$E" || true
+  fi
   for log in "$BASE/private/actual-owner-install.log" "$BASE/private/actual-owner-discovery-bind.log" "$BASE/private/actual-current-history-online-unbind.log"; do
     if [[ -f "$log" ]]; then grep -E '^PASS GATE (signed catalog secret field contract and opt-out installation refused|missing secret pending config and zero upstream|actual enabled install and secret keys only in API|actual rootless runtime with secret injection and no pre-access upstream|actual runtime only on internal bridge and exact local DNS endpoints|scoped installation database row contains names not secret values|actual tenant voucher form excludes cloud credentials|wrong ref opt-out and foreign tenant no discovery or upstream|foreign forged binding rejected or no telemetry and zero upstream|legitimate owner identity cache from actual TLS fixture|copied reference cannot trigger upstream or expose cloud secrets|actual owner bound identity and foreign detail denied|six fresh actual current measurements|six actual history measurements|owner online actual status|foreign tenant no current data|independent fixture status count and zero mutations|owner unbound access revoked and no later upstream|actual backend Agent logs contain no fixture secrets)$' "$log" >> "$E" || true; fi
   done
@@ -207,12 +210,7 @@ touch "$BASE/private/fixture-network-created"
 iptables -I DOCKER-USER -s 192.0.2.0/24 ! -d 192.0.2.0/24 -m comment --comment "$TP819_PROJECT-p038-only" -j REJECT
 touch "$BASE/private/egress-deny-installed"
 iptables -C DOCKER-USER -s 192.0.2.0/24 ! -d 192.0.2.0/24 -m comment --comment "$TP819_PROJECT-p038-only" -j REJECT
-STAGE=fixture-bridge-endpoints
-for service in backend mosquitto; do
-  cid=$(docker compose ps -q "$service")
-  [[ "$cid" =~ ^[0-9a-f]{64}$ ]]
-  docker network connect --alias "$service" "$FIXTURE_NET" "$cid" >> "$BASE/private/fixture-bridge-endpoints.log" 2>&1
-done
+step fixture-bridge-endpoints python3 "$CI/connect_fixture.py"
 # The synthetic server has no published host ports. Only it owns private DNS alias api.pleos.ai.
 step start-simulator docker run -d --name "$TP819_PROJECT-simulator" --network "$FIXTURE_NET" --network-alias api.pleos.ai --ip 192.0.2.240 --user 65534:65534 --read-only --cap-drop ALL --security-opt no-new-privileges --sysctl net.ipv4.ip_unprivileged_port_start=0 --mount "type=bind,source=$BASE/private/fixture/simulator,target=/app,readonly" --mount "type=bind,source=$BASE/private/fixture/config.json,target=/fixture/config.json,readonly" --mount "type=bind,source=$BASE/private/fixture/server.pem,target=/fixture/server.pem,readonly" --mount "type=bind,source=$BASE/private/fixture/server.key,target=/fixture/server.key,readonly" --entrypoint /app alpine@sha256:bc21487101ae47172509130ee1092cc273a831968d64b617776d1f69c81e42ab
 STAGE=fixture-no-egress
