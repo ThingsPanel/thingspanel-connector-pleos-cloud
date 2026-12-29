@@ -18,7 +18,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 35
     env:
-      PRODUCTION_SOURCE: 9d8f0cbaea3b169b1aa162dfd9e0970fcb9fc011
+      PRODUCTION_SOURCE: e8c0e8c3b74d0ee69fec4229a46a6761126aaca6
       CANDIDATE_VERSION: '0.1.0'
       REGISTRY_REPO: thingspanel/thingspanel-connector-pleos-cloud
     steps:
@@ -29,7 +29,7 @@ jobs:
           persist-credentials: false
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
-          ref: 9d8f0cbaea3b169b1aa162dfd9e0970fcb9fc011
+          ref: e8c0e8c3b74d0ee69fec4229a46a6761126aaca6
           path: source
           persist-credentials: false
       - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff
@@ -43,7 +43,7 @@ jobs:
           [[ "$(git -C source rev-parse HEAD)" == "$PRODUCTION_SOURCE" && -z "$(git -C source status --porcelain)" ]]
           [[ "$GITHUB_RUN_ID" =~ ^[0-9]+$ && "$GITHUB_RUN_ATTEMPT" =~ ^[0-9]+$ ]]
           git diff --name-only "$PRODUCTION_SOURCE" "$GITHUB_SHA" | LC_ALL=C sort > /tmp/p038-actual-files
-          printf '%s\n' '.github/workflows/build-license-candidate.yml' 'ci/v1410/README.md' 'ci/v1410/connect_fixture.py' 'ci/v1410/install_db_gate.py' 'ci/v1410/prepare_stack.py' 'ci/v1410/run.sh' 'ci/v1410/test_connect_fixture.py' 'ci/v1410/test_install_db_gate.py' 'ci/v1410/test_owner_stock.py' 'ci/verify-p038-candidate.py' | LC_ALL=C sort > /tmp/p038-expected-files
+          printf '%s\n' '.github/workflows/acceptance-v1410.yml' '.github/workflows/build-license-candidate.yml' 'ci/v1410/README.md' 'ci/v1410/run.sh' 'ci/v1410/test_owner_stock.py' 'ci/verify-p038-candidate.py' | LC_ALL=C sort > /tmp/p038-expected-files
           cmp /tmp/p038-expected-files /tmp/p038-actual-files
           TAG="candidate-$CANDIDATE_VERSION-$PRODUCTION_SOURCE-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
           echo "tag=ghcr.io/$REGISTRY_REPO:$TAG" >> "$GITHUB_OUTPUT"

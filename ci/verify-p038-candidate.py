@@ -5,7 +5,7 @@ import urllib.parse, urllib.request, urllib.error
 
 REPO='thingspanel/thingspanel-connector-pleos-cloud'
 REGISTRY='ghcr.io/'+REPO
-SOURCE='9d8f0cbaea3b169b1aa162dfd9e0970fcb9fc011'
+SOURCE='e8c0e8c3b74d0ee69fec4229a46a6761126aaca6'
 VERSION='0.1.0'
 ACCEPT=', '.join(('application/vnd.oci.image.index.v1+json','application/vnd.docker.distribution.manifest.list.v2+json','application/vnd.oci.image.manifest.v1+json','application/vnd.docker.distribution.manifest.v2+json'))
 class NoRedirect(urllib.request.HTTPRedirectHandler):

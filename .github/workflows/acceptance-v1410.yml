@@ -1,18 +1,58 @@
 name: P038 isolated ThingsPanel v1.4.10 acceptance
 on:
   workflow_dispatch:
+    inputs:
+      mode:
+        description: Source fixture, raw immutable candidate install, or CA-only fixture derivative
+        type: choice
+        default: source
+        options: [source, raw, fixture]
+      candidate_ref:
+        description: Immutable GHCR AMD64 child digest (raw/fixture only)
+        type: string
+        required: false
+      candidate_config:
+        description: Exact config digest from candidate build (raw/fixture only)
+        type: string
+        required: false
+      candidate_app:
+        description: Exact rootless app digest from candidate build (raw/fixture only)
+        type: string
+        required: false
 permissions:
   contents: read
+  packages: read
 jobs:
   acceptance:
     runs-on: ubuntu-24.04
     timeout-minutes: 50
     env:
       TP819_PROJECT: tp819-ci-${{ github.run_id }}-${{ github.run_attempt }}
+      TP819_ACCEPTANCE_MODE: ${{ inputs.mode }}
+      TP819_CANDIDATE_REF: ${{ inputs.candidate_ref }}
+      TP819_CANDIDATE_CONFIG: ${{ inputs.candidate_config }}
+      TP819_CANDIDATE_APP: ${{ inputs.candidate_app }}
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
           persist-credentials: false
+      - name: Verify packaged input contract
+        run: |
+          set -euo pipefail
+          case "$TP819_ACCEPTANCE_MODE" in
+            source) [[ -z "$TP819_CANDIDATE_REF" && -z "$TP819_CANDIDATE_CONFIG" && -z "$TP819_CANDIDATE_APP" ]];;
+            raw|fixture) [[ "$TP819_CANDIDATE_REF" =~ ^ghcr\.io/thingspanel/thingspanel-connector-pleos-cloud@sha256:[0-9a-f]{64}$ && "$TP819_CANDIDATE_CONFIG" =~ ^sha256:[0-9a-f]{64}$ && "$TP819_CANDIDATE_APP" =~ ^sha256:[0-9a-f]{64}$ ]];;
+            *) exit 1;;
+          esac
+      - uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9
+        if: inputs.mode != 'source'
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Pull exactly the approved registry child without running it
+        if: inputs.mode != 'source'
+        run: docker pull --platform linux/amd64 "$TP819_CANDIDATE_REF"
       - name: Actual isolated platform acceptance (no publication)
         run: |
           export TP819_LAB_DIR="$RUNNER_TEMP/$TP819_PROJECT/stack"
@@ -22,7 +62,7 @@ jobs:
           # identities must also be owned by root for cap_drop: ALL containers.
           # Use the disposable runner's root install path, not permissive chmod.
           rc=0
-          sudo env "PATH=$PATH" "GITHUB_ACTIONS=$GITHUB_ACTIONS" "RUNNER_OS=$RUNNER_OS" "RUNNER_ARCH=$RUNNER_ARCH" "RUNNER_TEMP=$RUNNER_TEMP" "TP819_PROJECT=$TP819_PROJECT" "TP819_LAB_DIR=$TP819_LAB_DIR" "TP819_EVIDENCE=$TP819_EVIDENCE" GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=safe.directory "GIT_CONFIG_VALUE_0=$PWD" bash ci/v1410/run.sh || rc=$?
+          sudo env "PATH=$PATH" "GITHUB_ACTIONS=$GITHUB_ACTIONS" "RUNNER_OS=$RUNNER_OS" "RUNNER_ARCH=$RUNNER_ARCH" "RUNNER_TEMP=$RUNNER_TEMP" "TP819_PROJECT=$TP819_PROJECT" "TP819_LAB_DIR=$TP819_LAB_DIR" "TP819_EVIDENCE=$TP819_EVIDENCE" "TP819_ACCEPTANCE_MODE=$TP819_ACCEPTANCE_MODE" "TP819_CANDIDATE_REF=$TP819_CANDIDATE_REF" "TP819_CANDIDATE_CONFIG=$TP819_CANDIDATE_CONFIG" "TP819_CANDIDATE_APP=$TP819_CANDIDATE_APP" GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=safe.directory "GIT_CONFIG_VALUE_0=$PWD" bash ci/v1410/run.sh || rc=$?
           # Hand only the sanitized artifact and its directories back to runner.
           if sudo test -f "$TP819_EVIDENCE/acceptance.txt"; then
             sudo chown "$(id -u):$(id -g)" "$(dirname "$TP819_LAB_DIR")" "$TP819_EVIDENCE" "$TP819_EVIDENCE/acceptance.txt"
